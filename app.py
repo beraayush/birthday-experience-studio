@@ -37,6 +37,8 @@ _load_dotenv(os.path.join(BASE_DIR, ".env"))
 CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "").strip()
 CLOUD_KEY = os.getenv("CLOUDINARY_API_KEY", "").strip()
 CLOUD_SECRET = os.getenv("CLOUDINARY_API_SECRET", "").strip()
+# Used to hide stored files and protect PINs. Changing it breaks links already created.
+APP_SECRET = os.getenv("APP_SECRET", "").strip() or CLOUD_SECRET
 
 MB = 1024 * 1024
 MAX_PHOTOS = 15
@@ -208,9 +210,21 @@ def validate_project(body, *, partial=None):
             if title or msg:
                 mysteries.append({"title": title or "Little Gift", "message": msg or "A surprise just for you!"})
 
+    reasons_in = body.get("reasons") if isinstance(body.get("reasons"), list) else []
+    reasons = [r for r in (clean_text(x, 100, field="balloon message") for x in reasons_in[:6]) if r]
+
+    open_in = body.get("openWhen") if isinstance(body.get("openWhen"), list) else []
+    open_when = []
+    for item in open_in[:3]:
+        if isinstance(item, dict):
+            title = clean_text(item.get("title"), 40, field="letter title")
+            msg = clean_text(item.get("message"), 400, multiline=True, field="open-when letter")
+            if title and msg:
+                open_when.append({"title": title, "message": msg})
+
     timeline_in = body.get("timeline") if isinstance(body.get("timeline"), list) else []
     timeline = []
-    for item in timeline_in[:6]:
+    for item in timeline_in[:MAX_PHOTOS]:
         if isinstance(item, dict):
             label = clean_text(item.get("label"), 40, field="timeline label")
             note = clean_text(item.get("note"), 160, field="timeline note")
@@ -227,7 +241,7 @@ def validate_project(body, *, partial=None):
 
     sched_in = body.get("schedule") if isinstance(body.get("schedule"), dict) else {}
     pin_raw = re.sub(r"\D", "", str(body.get("pin") or ""))[:6]
-    pin_hash = hashlib.sha256(pin_raw.encode("utf-8")).hexdigest() if len(pin_raw) >= 4 else ""
+    pin_hash = "h1:" + keyed_hash("pin", pin_raw) if len(pin_raw) >= 4 else ""
 
     rel = body.get("relationship")
     theme = body.get("theme")
@@ -249,6 +263,8 @@ def validate_project(body, *, partial=None):
         "letter": clean_text(body.get("letter"), 2000, multiline=True, field="letter"),
         "closingNote": clean_text(body.get("closingNote"), 500, multiline=True, field="closing note"),
         "coupons": coupons,
+        "reasons": reasons,
+        "openWhen": open_when,
         "mysteries": mysteries,
         "timeline": timeline,
         "quiz": {"question": quiz_q, "answer": quiz_a, "hint": quiz_hint} if (quiz_q and quiz_a) else None,
@@ -272,7 +288,10 @@ def validate_project(body, *, partial=None):
         "bgDim": clamp_int(body.get("bgDim"), 0, 80, 45),
         "bgBlur": clamp_int(body.get("bgBlur"), 0, 12, 2),
         "media": {
-            "photos": [valid_media_item(p, "photo", "photo") for p in photos_in],
+            "photos": [
+                {**valid_media_item(p, "photo", "photo"), "caption": clean_text(p.get("caption"), 40, field="caption")}
+                for p in photos_in
+            ],
             "customMagPages": [valid_media_item(pg, "mag_page", "magazine page") for pg in custom_pages_in],
             "audio": valid_media_item(media_in["audio"], "audio", "audio") if media_in.get("audio") else None,
             "video": valid_media_item(media_in["video"], "video", "video") if media_in.get("video") else None,
@@ -281,12 +300,45 @@ def validate_project(body, *, partial=None):
     }
 
 
+def keyed_hash(purpose, value):
+    return hmac.new(APP_SECRET.encode("utf-8"), f"{purpose}:{value}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+# Stored files are publicly downloadable, so their names must not be guessable from the share link.
 def doc_pid(pid):
-    return f"wishprise/projects/{pid}.json"
+    return f"wishprise/projects/{keyed_hash('doc', pid)[:40]}.json"
 
 
 def rx_pid(pid):
-    return f"wishprise/reactions/{pid}.json"
+    return f"wishprise/reactions/{keyed_hash('rx', pid)[:40]}.json"
+
+
+def load_record(folder, pid):
+    """Read from the private name, falling back to the name used by older wishes."""
+    current = doc_pid(pid) if folder == "projects" else rx_pid(pid)
+    found = cloud_get_latest_json(current)
+    return found if found is not None else cloud_get_latest_json(f"wishprise/{folder}/{pid}.json")
+
+
+def pin_matches(pin, stored):
+    if stored.startswith("h1:"):
+        return hmac.compare_digest("h1:" + keyed_hash("pin", pin), stored)
+    return hmac.compare_digest(hashlib.sha256(pin.encode("utf-8")).hexdigest(), stored)
+
+
+def private_content(doc):
+    return {
+        "letter": doc.get("letter", ""),
+        "closingNote": doc.get("closingNote", ""),
+        "coupons": doc.get("coupons", []),
+        "reasons": doc.get("reasons", []),
+        "openWhen": doc.get("openWhen", []),
+        "mysteries": doc.get("mysteries", []),
+        "timeline": doc.get("timeline", []),
+        "quiz": doc.get("quiz"),
+        "magazine": doc.get("magazine", {"mode": "auto"}),
+        "media": doc.get("media", {}),
+    }
 
 
 def _http_json(url, headers=None):
@@ -396,6 +448,7 @@ def _local_today_str(tz_name):
 
 
 @app.get("/")
+@app.get("/index.html")
 @app.get("/w/<wish_id>")
 def home(wish_id=None):
     resp = send_file(os.path.join(BASE_DIR, "index.html"), mimetype="text/html", max_age=0)
@@ -419,7 +472,7 @@ def health():
 def sign_upload():
     if not cloudinary_ready():
         return err_json(503, "Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET first")
-    if rate_limited("sign", 25, 600):
+    if rate_limited("sign", 90, 600):
         return err_json(429, "Too many upload requests. Please wait a bit.")
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
@@ -430,9 +483,11 @@ def sign_upload():
             wid = body.get("wish_id")
             if not isinstance(wid, str) or not ID_RE.match(wid):
                 raise ValidationError("Invalid surprise ID")
-            rec = cloud_get_latest_json(doc_pid(wid))
+            rec = load_record("projects", wid)
             if not isinstance(rec, dict) or "doc" not in rec:
                 return err_json(404, "Surprise not found")
+            if not (rec["doc"].get("security") or {}).get("askReaction", True):
+                return err_json(403, "Reactions are turned off for this surprise")
             plan = ["reaction"]
         else:
             plan = (
@@ -477,7 +532,7 @@ def create_wish():
 def get_wish(wish_id):
     if not ID_RE.match(wish_id):
         return err_json(404, "Surprise not found")
-    rec = cloud_get_latest_json(doc_pid(wish_id))
+    rec = load_record("projects", wish_id)
     if not isinstance(rec, dict) or "doc" not in rec:
         return err_json(404, "Surprise not found")
 
@@ -521,21 +576,14 @@ def get_wish(wish_id):
     }
 
     if is_owner or (not is_expired and not is_scheduled_locked and not has_pin):
-        public_doc.update({
-            "letter": doc.get("letter", ""),
-            "closingNote": doc.get("closingNote", ""),
-            "coupons": doc.get("coupons", []),
-            "mysteries": doc.get("mysteries", []),
-            "timeline": doc.get("timeline", []),
-            "quiz": doc.get("quiz"),
-            "magazine": doc.get("magazine", {"mode": "auto"}),
-            "media": doc.get("media", {}),
-        })
+        public_doc.update(private_content(doc))
     else:
         public_doc.update({
             "letter": "",
             "closingNote": "",
             "coupons": [],
+            "reasons": [],
+            "openWhen": [],
             "mysteries": [],
             "timeline": [],
             "quiz": None,
@@ -544,7 +592,7 @@ def get_wish(wish_id):
         })
 
     if is_owner:
-        rx = cloud_get_latest_json(rx_pid(wish_id))
+        rx = load_record("reactions", wish_id)
         if isinstance(rx, dict):
             public_doc["reaction"] = rx
 
@@ -557,9 +605,9 @@ def get_wish(wish_id):
 def unlock_wish(wish_id):
     if not ID_RE.match(wish_id):
         return err_json(404, "Surprise not found")
-    if rate_limited("pin", 15, 300):
+    if rate_limited("pin", 15, 300) or rate_limited(f"pin:{wish_id}", 30, 900):
         return err_json(429, "Too many PIN attempts. Wait a few minutes.")
-    rec = cloud_get_latest_json(doc_pid(wish_id))
+    rec = load_record("projects", wish_id)
     if not isinstance(rec, dict) or "doc" not in rec:
         return err_json(404, "Surprise not found")
     doc = rec["doc"]
@@ -573,39 +621,17 @@ def unlock_wish(wish_id):
     body = request.get_json(silent=True) or {}
     pin_submitted = re.sub(r"\D", "", str(body.get("pin") or ""))
     expected_hash = (doc.get("security") or {}).get("pinHash", "")
-    if not expected_hash:
-        return jsonify(ok=True, content={
-            "letter": doc.get("letter", ""),
-            "closingNote": doc.get("closingNote", ""),
-            "coupons": doc.get("coupons", []),
-            "mysteries": doc.get("mysteries", []),
-            "timeline": doc.get("timeline", []),
-            "quiz": doc.get("quiz"),
-            "magazine": doc.get("magazine", {"mode": "auto"}),
-            "media": doc.get("media", {}),
-        })
-
-    cand_hash = hashlib.sha256(pin_submitted.encode("utf-8")).hexdigest()
-    if not hmac.compare_digest(cand_hash, expected_hash):
+    if expected_hash and not pin_matches(pin_submitted, expected_hash):
         return err_json(401, "Incorrect PIN")
 
-    return jsonify(ok=True, content={
-        "letter": doc.get("letter", ""),
-        "closingNote": doc.get("closingNote", ""),
-        "coupons": doc.get("coupons", []),
-        "mysteries": doc.get("mysteries", []),
-        "timeline": doc.get("timeline", []),
-        "quiz": doc.get("quiz"),
-        "magazine": doc.get("magazine", {"mode": "auto"}),
-        "media": doc.get("media", {}),
-    })
+    return jsonify(ok=True, content=private_content(doc))
 
 
 @app.patch("/api/wish/<wish_id>")
 def update_wish(wish_id):
     if not ID_RE.match(wish_id):
         return err_json(404, "Surprise not found")
-    rec = cloud_get_latest_json(doc_pid(wish_id))
+    rec = load_record("projects", wish_id)
     if not isinstance(rec, dict) or "doc" not in rec:
         return err_json(404, "Surprise not found")
     body = request.get_json(silent=True) or {}
@@ -629,12 +655,15 @@ def save_reaction(wish_id):
         return err_json(404, "Surprise not found")
     if rate_limited("reaction", 12, 600):
         return err_json(429, "Too many requests. Please try again shortly.")
-    rec = cloud_get_latest_json(doc_pid(wish_id))
+    rec = load_record("projects", wish_id)
     if not isinstance(rec, dict) or "doc" not in rec:
         return err_json(404, "Surprise not found")
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return err_json(400, "Expected JSON object")
+
+    if not (rec["doc"].get("security") or {}).get("askReaction", True):
+        return err_json(403, "Reactions are turned off for this surprise")
 
     note = clean_text(body.get("note"), 500, multiline=True, field="reaction note")
     item = None
@@ -669,6 +698,7 @@ def handle_err(exc):
 CSP = "; ".join([
     "default-src 'self'",
     "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com",
+    "worker-src 'self' blob:",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src https://fonts.gstatic.com",
     "img-src 'self' data: blob: https://res.cloudinary.com",
